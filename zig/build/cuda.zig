@@ -156,7 +156,9 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_lanes.addImport("dsv41", ds_check.import_table.get("dsv41").?);
     ds_lanes.addImport("cuda", cuda);
     ds_lanes.addImport("lanes", mods.lanes);
-    b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes }));
+    const ds_lanes_exe = b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes });
+    b.installArtifact(ds_lanes_exe);
+    b.step("tf-dsv41-lanes", "round2 profile: the lanes binary alone").dependOn(&b.addInstallArtifact(ds_lanes_exe, .{}).step);
     _ = nativeServer(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core, mods.tokenizer, build_options, true);
 }
 

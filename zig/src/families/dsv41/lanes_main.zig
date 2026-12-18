@@ -169,6 +169,9 @@ pub fn main(init: std.process.Init) !u8 {
                 w.print("{{\"rank\": {d}, \"prefill_phases_ms\": {{", .{o.rank}) catch {};
                 for (dsv41.round.PhaseTimer.phases, 0..) |name, i| w.print("{s}\"{s}\": {d:.3}", .{ if (i == 0) "" else ", ", name, if (tm.rounds == 0) 0 else tm.ms[i] / @as(f64, @floatFromInt(tm.rounds)) }) catch {};
                 w.print("}}, \"chunks\": {d}}}\n", .{tm.rounds}) catch {};
+                w.print("{{\"rank\": {d}, \"prefill_phases_total_ms\": {{", .{o.rank}) catch {};
+                for (dsv41.round.PhaseTimer.phases, 0..) |pn, i| w.print("{s}\"{s}\": {d:.3}", .{ if (i == 0) "" else ", ", pn, tm.ms[i] }) catch {};
+                w.print("}}, \"chunks\": {d}}}\n", .{tm.rounds}) catch {};
             }
             w.flush() catch {};
         };
@@ -256,6 +259,12 @@ pub fn main(init: std.process.Init) !u8 {
             try w.print("{{\"rank\": 0, \"request\": {d}, \"name\": \"{s}\", \"tokens\": {d}, \"reason\": \"{s}\", \"token_sha\": \"{s}\", \"expect_sha\": \"{s}\", \"equal\": {}, \"rounds\": {d}, \"drafted\": {d}, \"accepted\": {d}, \"min_rows\": {d}, \"seconds\": {d:.2}, \"reply\": [", .{ j.index, j.req.name, reply.len, j.stream.reason.name(), sha, j.req.expect_sha orelse "", equal, j.stream.rounds, j.stream.drafted, j.stream.accepted, j.stream.min_rows, seconds(j.began, io) });
             for (reply, 0..) |t, k| try w.print("{s}{d}", .{ if (k == 0) "" else ", ", t });
             try w.print("]}}\n", .{});
+            // round2 profile: the prefill PhaseTimer's running totals (ms summed over chunks) after each request
+            if (m.ptimer) |tm| {
+                try w.print("{{\"rank\": 0, \"after_request\": \"{s}\", \"cum_prefill_phases_total_ms\": {{", .{j.req.name});
+                for (dsv41.round.PhaseTimer.phases, 0..) |pn, i| try w.print("{s}\"{s}\": {d:.3}", .{ if (i == 0) "" else ", ", pn, tm.ms[i] });
+                try w.print("}}, \"cum_chunks\": {d}}}\n", .{tm.rounds});
+            }
             try w.flush();
             j.stream.deinit(gpa);
             j.proposer.deinit();

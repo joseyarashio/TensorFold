@@ -1,7 +1,9 @@
 # TF_DS_X3GM: ashhart / MiaAI-Lab x3gm in the p20 dsv41 engine (Round 3, Track B)
 
-Branch `p21-x3gm` (from `dgx-spark-tp2-p20-thinksplit` @ 0d2b0be1b4). Status: **built and CPU-tested, not yet run on a GPU.**
-Nothing here has touched production; every GPU step below needs a maintenance window.
+Branch `p21-x3gm` (from `dgx-spark-tp2-p20-thinksplit` @ 0d2b0be1b4). Status: **GPU-validated and SERVING since 2026-12-19 04:54 (TF_DS_X3GM=1 on both ranks; round 3 KEEP, tag v2b2-p22-x3gm).**
+Results: dgx-spark-tp2-recipes `benchmarks/results/round3_x3gm_20261219/VERDICT.md`. S1: layers 0/18/23 cos >= 0.999999996, bad 0,
+deterministic, v3 x1.05-1.15 at 2,048 rows (mtp.0 has bad > 0 but never runs x3gm when serving). S2: moe 245.7 -> 207.1 ms/1K,
+total +9.2% (50K) / +10.8% (100K), token_sha = ctl. S3: cold prefill +10.3-13.3% (32K-100K), 30-q 28/30 same misses.
 
 ## What it is
 - `TF_DS_X3GM` unset / `""` / `0`: loads nothing and prompt.moe calls `exl3_experts.prompt` exactly as p20 does.
@@ -109,6 +111,7 @@ $B p50k  ~/.cache/round2-profile/req/p50k_x2.json  x3gm2    # TF_DS_X3GM=2 (v2),
 $B p100k ~/.cache/round2-profile/req/p100k_x2.json ctl
 $B p100k ~/.cache/round2-profile/req/p100k_x2.json x3gm
 $B p50k  ~/.cache/round2-profile/req/p50k_x2.json  x3gm nsys   # optional kernel table (run nsys stats inside the image)
+PROFILE=0 $B needles ~/.cache/x3gm-prof/req/needles.json x3gm   # requests that DECODE: --profile 2 dies at the first decode step
 ~/start-dsv41.sh   # restore; verify md5 rank0 f0bf180b... rank1 19b96878..., 1-token chat, proxy, watchdog
 ```
 Logs: `~/.cache/x3gm-prof/results/raw/<tag>_<arm>_rank{0,1}.log`. Compare the `prefill_phases_total_ms` "moe" phase and

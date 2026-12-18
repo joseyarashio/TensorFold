@@ -259,7 +259,11 @@ pub const Model = struct {
                 const sms: u32 = @intCast(try ctx.attribute(.multiprocessor_count));
                 const optin: u32 = @intCast(try ctx.attribute(.max_shared_memory_per_block_optin));
                 m.x3k = try exl3_x3gm.Kernels.load(d, cuda.kernels.dsv41_x3gm, sms, optin);
-                std.log.info("x3gm: on (rank {d}, TF_DS_X3GM v{d}): prompt chunks' routed experts through x3gm ({d} SMs; CTAs an SM gate/up {d}, down {d})", .{ o.rank, @intFromEnum(x3_mode), sms, if (x3_mode == .v3) m.x3k.?.gu3.per_sm else m.x3k.?.gu2.per_sm, if (x3_mode == .v3) m.x3k.?.dn3.per_sm else m.x3k.?.dn2.per_sm });
+                if (!m.x3k.?.fits(x3_mode)) {
+                    std.log.warn("x3gm: TF_DS_X3GM v{d}'s kernels do not fit an SM here (rank {d}): the served experts run", .{ @intFromEnum(x3_mode), o.rank });
+                    m.x3k.?.unload();
+                    m.x3k = null;
+                } else std.log.info("x3gm: on (rank {d}, TF_DS_X3GM v{d}): prompt chunks' routed experts through x3gm ({d} SMs; CTAs an SM gate/up {d}, down {d})", .{ o.rank, @intFromEnum(x3_mode), sms, if (x3_mode == .v3) m.x3k.?.gu3.per_sm else m.x3k.?.gu2.per_sm, if (x3_mode == .v3) m.x3k.?.dn3.per_sm else m.x3k.?.dn2.per_sm });
             }
         }
         errdefer if (m.x3k) |*x| x.unload();

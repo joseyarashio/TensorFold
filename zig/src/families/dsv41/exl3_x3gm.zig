@@ -212,6 +212,15 @@ pub const Kernels = struct {
         };
     }
 
+    /// Whether `mode`'s gate / up and down instances got at least one CTA an SM (else the served path runs).
+    pub fn fits(k: *const Kernels, mode: Mode) bool {
+        return switch (mode) {
+            .off => false,
+            .v2 => k.gu2.per_sm > 0 and k.dn2.per_sm > 0,
+            .v3 => k.gu3.per_sm > 0 and k.dn3.per_sm > 0,
+        };
+    }
+
     pub fn unload(k: *Kernels) void {
         k.module.unload();
         k.* = undefined;

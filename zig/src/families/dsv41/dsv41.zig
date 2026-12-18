@@ -32,6 +32,7 @@ pub const exl3_prefill = @import("exl3_prefill.zig");
 pub const ops = @import("ops.zig");
 pub const exl3_experts = @import("exl3_experts.zig");
 pub const exl3_experts_rec = @import("exl3_experts_rec.zig");
+pub const exl3_x3gm = @import("exl3_x3gm.zig");
 pub const prompt = @import("prompt.zig");
 pub const exact = @import("exact.zig");
 pub const rdma_seq = @import("rdma_seq.zig");
@@ -77,6 +78,7 @@ test {
     refAll(tri_attn);
     refAll(tri_markov);
     refAll(tri_hc);
+    refAll(exl3_x3gm);
     refAll(exl3_prefill);
     refAll(ops);
     refAll(exl3_experts);

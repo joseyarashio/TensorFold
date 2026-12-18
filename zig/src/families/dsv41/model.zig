@@ -29,6 +29,7 @@ const link = @import("link.zig");
 const ring2d = @import("ring2d.zig");
 const rdma = @import("rdma.zig");
 const rdma_env = @import("rdma_env.zig");
+const exl3_x3gm = @import("exl3_x3gm.zig");
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
@@ -91,6 +92,7 @@ pub const Model = struct {
     pf: exl3_prefill.Kernels,
     lg: exl3_linear.Kernels,
     exk: exl3_experts.Kernels,
+    x3k: ?exl3_x3gm.Kernels = null, // TF_DS_X3GM's kernels (loaded only when it is on)
     ops: ops_mod.Ops,
     ex: exact.Exact,
     rope_buf: cuda.DeviceBuffer,
@@ -189,6 +191,7 @@ pub const Model = struct {
         m.ahead = null;
         m.lead = .{};
         m.rdma_mod = null;
+        m.x3k = null;
         m.ring = null;
         m.graphs = null;
         m.pgraphs = null;
@@ -245,6 +248,21 @@ pub const Model = struct {
         errdefer m.ops.unload();
         m.ex = try exact.Exact.load(d, cuda.kernels.dsv41_torch);
         errdefer m.ex.unload();
+        // TF_DS_X3GM=1 (v3) / 2 (v2): the prompt chunks' routed experts through x3gm (exl3_x3gm.zig); unset or 0
+        // loads nothing and every launch is the served build's. Read on each rank (both should set it alike: the two
+        // ranks' partials are summed, so a mismatch is the same model at mixed summation orders, not a hang).
+        const x3_mode = try exl3_x3gm.modeEnv();
+        if (x3_mode != .off) {
+            if (sp.pair != null) {
+                std.log.warn("x3gm: TF_DS_X3GM ignored on the 2D split (rank {d}): the served experts run", .{o.rank});
+            } else {
+                const sms: u32 = @intCast(try ctx.attribute(.multiprocessor_count));
+                const optin: u32 = @intCast(try ctx.attribute(.max_shared_memory_per_block_optin));
+                m.x3k = try exl3_x3gm.Kernels.load(d, cuda.kernels.dsv41_x3gm, sms, optin);
+                std.log.info("x3gm: on (rank {d}, TF_DS_X3GM v{d}): prompt chunks' routed experts through x3gm ({d} SMs; CTAs an SM gate/up {d}, down {d})", .{ o.rank, @intFromEnum(x3_mode), sms, if (x3_mode == .v3) m.x3k.?.gu3.per_sm else m.x3k.?.gu2.per_sm, if (x3_mode == .v3) m.x3k.?.dn3.per_sm else m.x3k.?.dn2.per_sm });
+            }
+        }
+        errdefer if (m.x3k) |*x| x.unload();
 
         // the RoPE tables (the served build's bits: torch CPU pow and polar), every position of the pool
         const half = c.rope_dim / 2;
@@ -286,6 +304,10 @@ pub const Model = struct {
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         m.eng.round_rows = o.round_rows;
+        if (m.x3k) |*x| {
+            m.eng.x3 = x;
+            m.eng.x3_mode = x3_mode;
+        }
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, o.pool);
         m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
         m.blas = try cublas.Blas.open(m.stream, m.ch.blas_ws);
@@ -386,6 +408,7 @@ pub const Model = struct {
         m.rope_buf.free();
         m.ex.unload();
         m.ops.unload();
+        if (m.x3k) |*x| x.unload();
         m.exk.unload();
         m.lg.unload();
         m.pf.unload();

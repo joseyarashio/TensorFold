@@ -30,6 +30,7 @@ const kernels = [_]Kernel{
     .{ .name = "dsv41_ops", .flags = torch_ops }, // ours: the DeepSeek-V4.1 casts torch_ops/ lacks
     .{ .name = "dsv41_torch", .flags = torch_ops }, // ours: DeepSeek-V4.1 torch arithmetic at torch's rounding points
     .{ .name = "dsv41_rdma", .src = "dsv41/rdma_gather", .flags = &.{"-O3"} }, // ours: the decode gathers' RDMA kernel pair
+    .{ .name = "dsv41_x3gm", .src = "dsv41/x3gm", .flags = &.{ "-O3", "-diag-suppress", "177" } }, // ashhart / MiaAI-Lab x3gm (TF_DS_X3GM)
 };
 
 /// torch.utils.cpp_extension's own nvcc flags (torch 2.13): C++20 and which half/bf16 operators the headers define.
@@ -159,6 +160,12 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const ds_lanes_exe = b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes });
     b.installArtifact(ds_lanes_exe);
     b.step("tf-dsv41-lanes", "round2 profile: the lanes binary alone").dependOn(&b.addInstallArtifact(ds_lanes_exe, .{}).step);
+    // TF_DS_X3GM's parity and speed against the served experts on a few real layers (one GPU)
+    const ds_x3 = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/x3gm_check_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    ds_x3.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_x3.addImport("cuda", cuda);
+    const ds_x3_exe = b.addExecutable(.{ .name = "tf-dsv41-x3gm-check", .root_module = ds_x3 });
+    b.step("tf-dsv41-x3gm-check", "TF_DS_X3GM parity and speed on real layers (one GPU)").dependOn(&b.addInstallArtifact(ds_x3_exe, .{}).step);
     _ = nativeServer(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core, mods.tokenizer, build_options, true);
 }
 

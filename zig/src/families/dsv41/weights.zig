@@ -46,6 +46,11 @@ pub const Experts = struct {
     shared_gate: [2]u64 = .{ 0, 0 }, // the shared expert's gate trellis: its first byte and length (the paced L2 prefetch)
     shared_up: [2]u64 = .{ 0, 0 }, // its up and down trellises the same way (the served "moe" fork reads all three)
     shared_down: [2]u64 = .{ 0, 0 },
+    // the widths present (bit K2) of gate / up and of down, and whether every expert's gate and up share one width:
+    // what TF_DS_X3GM's gm2 / gm3 launches dispatch on (exl3_x3gm.unsupported); 0 / false: unknown (never x3gm)
+    k2_set_gu: u32 = 0,
+    k2_set_d: u32 = 0,
+    gu_same: bool = false,
 };
 
 pub const Layer = struct {
@@ -404,6 +409,12 @@ const Loader = struct {
         x.k2_d = .{ std.math.maxInt(u32), 0 };
         for (k2s[0 .. 2 * e_count]) |v| x.k2_gu = .{ @min(x.k2_gu[0], @as(u32, @intCast(v))), @max(x.k2_gu[1], @as(u32, @intCast(v))) };
         for (k2s[2 * e_count ..]) |v| x.k2_d = .{ @min(x.k2_d[0], @as(u32, @intCast(v))), @max(x.k2_d[1], @as(u32, @intCast(v))) };
+        x.k2_set_gu = 0;
+        x.k2_set_d = 0;
+        x.gu_same = true;
+        for (k2s[0 .. 2 * e_count]) |v| x.k2_set_gu |= @as(u32, 1) << @intCast(@min(v, 31));
+        for (k2s[2 * e_count ..]) |v| x.k2_set_d |= @as(u32, 1) << @intCast(@min(v, 31));
+        for (0..e_count) |e| x.gu_same = x.gu_same and k2s[e] == k2s[e_count + e];
         // stack(mats, j, n): every expert's scale row in order; suh_d is down's input signs on gate / up's blocks
         // (experts2d.prepare: the half's [gu - half), all of it but on a 2D node)
         const off = gu[0] - half[0];
@@ -505,6 +516,15 @@ const Loader = struct {
         return lay;
     }
 };
+
+/// One block's experts alone ("layers.<i>" or "mtp.<j>"), as load() lays them out (tf-dsv41-x3gm-check: a few layers'
+/// real experts without the rest of the rank's weights). The device buffers are w's.
+pub fn loadLayerExperts(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, w: *Weights, prefix: []const u8, n_experts: usize) !Experts {
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = w };
+    defer L.deinit();
+    const xp = s.expertParts(c);
+    return L.experts(prefix, n_experts, xp.half, xp.gu, xp.dcols, c.hidden);
+}
 
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order).
 pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool) !Weights {

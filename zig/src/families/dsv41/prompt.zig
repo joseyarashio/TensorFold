@@ -23,6 +23,7 @@ const tri_markov = @import("tri_markov.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
+const exl3_x3gm = @import("exl3_x3gm.zig");
 const ops = @import("ops.zig");
 const cublas = @import("cublas.zig");
 const comm = @import("comm.zig");
@@ -164,6 +165,9 @@ pub const Engine = struct {
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     two: ?*const prompt2d.Two = null, // a node of the four-node 2D split (prompt2d.zig); `world` stays TP2's
     ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
+    // TF_DS_X3GM (exl3_x3gm.zig): a prompt chunk's routed experts through x3gm; null: the served path, untouched
+    x3: ?*const exl3_x3gm.Kernels = null,
+    x3_mode: exl3_x3gm.Mode = .off,
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
     /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
@@ -275,6 +279,8 @@ pub const Chunk = struct {
     pm: u64, // fp32 [cap, D]: the MoE partial
     gm: u64, // fp32 [world, cap, D]: its gather (the pending post)
     xs: exl3_experts.Scratch,
+    // TF_DS_X3GM: x3gm's plan tables (its rows and partials live in xs: xg / xu / y in z, xd in xg); null when off
+    x3s: ?exl3_x3gm.Scratch = null,
     // Model._moe_scratch's decode scratch: windows under 64 rows (a prompt's small chunk, every decode round), one for
     // every layer of the same slots and experts, its epoch carried from call to call
     xsd: exl3_experts.DecodeScratch,
@@ -497,6 +503,8 @@ pub const Chunk = struct {
         ch.gxh = try a.take(128 * max_gk * 2);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
         try rg.place(a);
+        // TF_DS_X3GM: its buffers over the served scratch, once TF_DS_PROMPT_ALIAS has placed it (xs.z, xs.xg)
+        if (e.x3 != null and e.two == null) ch.x3s = try x3Scratch(a, ch.xs, cap, sl, ex);
         // the scratch as experts.py makes it: zeros, the member lists -1
         const xs = ch.xs;
         for ([_]u64{ xs.xg, xs.xu, xs.xd, xs.z, xs.no_y, xs.ids, xs.count, xs.counts }, [_]usize{ sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7] }) |p, n| try fill(e, p, 0, n);
@@ -1082,6 +1090,32 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     swapStreams(ch, src);
 }
 
+/// TF_DS_X3GM's buffers over the served scratch (Mia's block_prefill_moe layout): the rotated rows xg / xu [P, D] fp16
+/// and down's output y [P, D] fp32 in z (promptZ >= D floats a pair), Xd [P, I] fp16 in xg (D >= I); gate / up reads
+/// xg / xu before down writes y, and the combine writes pm (TF_DS_PROMPT_ALIAS: xg's region) after down's last read
+/// of Xd. The plan tables are new (order [P], three [planPasses] tables, npass, two tickets: ~0.1 MiB a chunk).
+pub fn x3Scratch(a: *Arena, xs: exl3_experts.Scratch, cap: usize, sl: usize, ex: weights.Experts) !exl3_x3gm.Scratch {
+    const d: usize = ex.dims;
+    const i: usize = ex.width;
+    const p = cap * sl;
+    if (exl3_experts.Scratch.promptZ(d, i) < d or i > d) return error.UnsupportedShape;
+    const t = exl3_x3gm.planPasses(p, ex.count, exl3_x3gm.bm);
+    return .{
+        .rows = cap,
+        .slots = sl,
+        .xg = xs.z,
+        .xu = xs.z + 2 * p * d,
+        .xd = xs.xg,
+        .y = xs.z,
+        .order = try a.take(4 * p),
+        .pe = try a.take(4 * t),
+        .poff = try a.take(4 * t),
+        .pcnt = try a.take(4 * t),
+        .npass = try a.take(4),
+        .ticket = try a.take(8),
+    };
+}
+
 /// Model.moe of a prompt chunk: the gate's logits in fp32 (x.float() @ gate_w.float().t(), one cuBLAS GEMM as torch
 /// issues it), the routing (the shared expert in every row's last slot) and the routed experts: the partial pm [n, D].
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
@@ -1106,6 +1140,9 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
     // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
     if (n < exl3_experts.exact_rows) return exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+    // TF_DS_X3GM: x3gm where the layer's widths and shapes allow it (exl3_x3gm.unsupported), else the served path
+    if (e.x3) |k| if (ch.x3s) |sc| if (exl3_x3gm.unsupported(lay.experts, sc.slots, n, sc.rows) == null)
+        return exl3_x3gm.prompt(k, e.x3_mode, e.s, lay.experts, sc, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
     try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
 }
 

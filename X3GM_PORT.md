@@ -62,6 +62,26 @@ git archive 1a4e1c52de | tar -x -C ~/.cache/x3gm-control-src
 rsync -a out.p21x3gm/{bin,native} 10.100.184.1:~/TensorFold-dsv41-zig/out.p21x3gm/ ; rsync -a out.p20lanes/bin 10.100.184.1:~/TensorFold-dsv41-zig/out.p20lanes/
 ```
 
+## Artifacts (built from 8f2f60b009; sha256)
+- `out.p21x3gm/native/bin/tensorfold-native` fafc2eaeb27eb992a4251769651a2166c394ab5e38544f66795b47521a9bf31c
+- `out.p21x3gm/bin/tf-dsv41-lanes` 8b94e00871f5f1fab4312d1564e078106850193de0335c747188a7136198c63e (also on Node2)
+- `out.p21x3gm/bin/tf-dsv41-x3gm-check` 2f96ff357b6fc23c621072107fa9c177b4f664066066c4237f7943b3dd71a2d7
+- `out.p20lanes/bin/tf-dsv41-lanes` (control, 1a4e1c52de) ad61f6b59ac9e71d7a4330c23f018a9aa99172afedcac8446ed246c0024c304e (also on Node2)
+- `fatbins.x3gm/dsv41_x3gm.fatbin` 0d28fa210f2a9abc6ec3142c88f28ca8fcff723ae5c38f889a61d321264c0a4f (the other 21 are prod's, md5-identical)
+- Rebuilding from the same commit gives other hashes because embedded paths and build ids differ; use these hashes to identify the binaries, not to check reproducibility.
+
+## CPU tests (done)
+- lanes 57/57, engine_api 46/46, server 162/163 (known `late_system_test`).
+- dsv41 module (all 7 x3gm tests pass; per-test results otherwise identical to unmodified p20, which also has 2
+  NotADecodeWindow failures and a SEGV in `lanes.test.a prompt with images does not cut in ...`):
+```
+echo 'pub const with_kernels: bool = false;' > /tmp/kopts.zig; Z=zig/src
+zig test -lc [--test-filter x3gm] --dep cuda --dep lanes --dep core --dep fabric -Mroot=$Z/families/dsv41/dsv41.zig \
+ --dep kernel_options --dep stagger -Mcuda=$Z/cuda/root.zig -Mkernel_options=/tmp/kopts.zig -Mstagger=$Z/core/stagger.zig \
+ --dep grammar -Mlanes=$Z/core/lanes/lanes.zig -Mgrammar=$Z/core/grammar/grammar.zig \
+ --dep tokenizer -Mcore=$Z/core/root.zig -Mtokenizer=$Z/core/tokenizer/tokenizer.zig -Mfabric=$Z/fabric/fabric.zig
+```
+
 ## GPU step 1: kernel parity + speed (one GPU, rank-0 weights, prod stopped on Node1)
 ```
 docker stop dsv41-rank0           # (or the whole pair for step 2)

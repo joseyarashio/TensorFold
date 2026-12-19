@@ -570,12 +570,15 @@ pub const Lanes = struct {
                 // in place unless the extent runs past the pool, a live stream holds it, or another kept state has
                 // rows past the kept ones (resuming there would stale it: the rows go to a free extent instead, as
                 // the Python lane's _place resumes "here" only in a free extent)
-                moved = sn.base + size > m.pool_cap or clashes(taken[0..nt], sn.base, sn.base + size) or self.keptOver(sn.base + sn.at, sn.base + size, sn);
+                // a state read back from disk (staged) holds no rows in the pool yet: it always takes a free extent,
+                // never base 0 by default (importing there wrote over another kept state's rows)
+                moved = sn.staged_b != null or sn.base + size > m.pool_cap or clashes(taken[0..nt], sn.base, sn.base + size) or self.keptOver(sn.base + sn.at, sn.base + size, sn);
             } else s.reuse_failed = true;
         }
-        const base = if (kept != null and !moved) kept.?.base else try self.placeKept(taken[0..nt], size, kept);
+        const source: ?*Snap = if (kept) |sn| (if (sn.staged_b != null) null else sn) else null;
+        const base = if (kept != null and !moved) kept.?.base else try self.placeKept(taken[0..nt], size, source);
         // placeKept may grow the source in place when a separate copy cannot fit.
-        if (kept) |sn| moved = base != sn.base;
+        if (kept) |sn| moved = sn.staged_b != null or base != sn.base;
         if (s.cut_in > 0) {
             const resume_at: usize = if (kept) |sn| (if (moved and sn.stale) 0 else sn.at) else 0;
             if (len - resume_at > s.cut_in or lanes.Engine.picturesPast(s.images, resume_at)) {
@@ -674,6 +677,7 @@ pub const Lanes = struct {
                 gpa.free(staged);
                 sn.staged_b = null;
                 sn.base = base;
+                sn.end = base + size;
             } else if (base != sn.base) {
                 try m.copyExtent(sn.base, base, sn.at);
             }
@@ -915,7 +919,7 @@ pub const Lanes = struct {
             kept.clearRetainingCapacity();
             rows.clearRetainingCapacity();
             try rows.appendSlice(gpa, live);
-            for (self.snaps.items) |sn| if (!sn.stale) {
+            for (self.snaps.items) |sn| if (!sn.stale and sn.staged_b == null) {
                 try kept.append(gpa, .{ sn.base, sn.at, sn.end });
                 try rows.append(gpa, .{ sn.base, sn.base + sn.at });
             };
@@ -936,7 +940,7 @@ pub const Lanes = struct {
                 return sn.base;
             };
             const victim = for (self.snaps.items) |sn| {
-                if (!sn.stale and sn != source and !clashes(live, sn.base, sn.base + sn.at)) break sn;
+                if (!sn.stale and sn.staged_b == null and sn != source and !clashes(live, sn.base, sn.base + sn.at)) break sn;
             } else if (source) |sn| (if (!sn.stale and !clashes(live, sn.base, sn.base + sn.at)) sn else return error.ContextFull) else return error.ContextFull;
             noteStale(victim, "a placement needed its room (oldest first)");
             victim.stale = true;
@@ -950,7 +954,7 @@ pub const Lanes = struct {
 
     /// Whether a kept state other than `except` and its shorter siblings has rows in [lo, hi); a longer one may be another conversation's.
     fn keptOver(self: *const Lanes, lo: usize, hi: usize, except: *const Snap) bool {
-        for (self.snaps.items) |sn| if (sn != except and !sn.stale and (sn.base != except.base or sn.at > except.at) and sn.base < hi and lo < sn.base + sn.at) return true;
+        for (self.snaps.items) |sn| if (sn != except and !sn.stale and sn.staged_b == null and (sn.base != except.base or sn.at > except.at) and sn.base < hi and lo < sn.base + sn.at) return true;
         return false;
     }
 
@@ -963,7 +967,7 @@ pub const Lanes = struct {
 
     /// Kept states with rows in [lo, hi) go stale (a stream writes there), `except` aside.
     fn staleOver(self: *Lanes, lo: usize, hi: usize, except: ?*Snap) void {
-        for (self.snaps.items) |sn| if (sn != except and sn.base < hi and lo < sn.base + sn.at) {
+        for (self.snaps.items) |sn| if (sn != except and sn.staged_b == null and sn.base < hi and lo < sn.base + sn.at) {
             if (!sn.stale) noteStale(sn, "a stream writes over its rows");
             sn.stale = true;
         };
@@ -1203,8 +1207,15 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
     var kept: std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer) = .empty; // rank 0's kept states, this rank's part
     defer {
         var ki = kept.valueIterator();
-        while (ki.next()) |b| b.free();
+        while (ki.next()) |b| if (b.ptr != 0) b.free();
         kept.deinit(gpa);
+    }
+    // states read back from disk: their compressed rows wait on the host until rank 0 places them (snap_restore)
+    var staged: std.AutoHashMapUnmanaged(u64, []u8) = .empty;
+    defer {
+        var si = staged.valueIterator();
+        while (si.next()) |b| gpa.free(b.*);
+        staged.deinit(gpa);
     }
     while (true) {
         // the next primitive, polled for 20 ms before the read blocks (rank 0 sends it a fraction of a millisecond
@@ -1346,7 +1357,10 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                 const to: usize = @intCast(try r.int(u64));
                 const at: usize = @intCast(try r.int(u64));
                 const b = kept.get(id) orelse return error.UnknownSnapshot; // rank 0 restores only states both ranks keep
-                if (from != to and b.ptr != 0) m.copyExtent(from, to, at) catch |err| refused(err);
+                if (staged.fetchRemove(id)) |kv| { // read back from disk: its rows go where rank 0 placed them
+                    m.importExtent(to, at, kv.value) catch |err| refused(err);
+                    gpa.free(kv.value);
+                } else if (from != to and b.ptr != 0) m.copyExtent(from, to, at) catch |err| refused(err);
                 if (b.ptr != 0) m.snapCopy(s, b.ptr, false) catch |err| refused(err);
             },
             .snap_drop => {
@@ -1355,6 +1369,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                     var b = kv.value;
                     if (b.ptr != 0) b.free();
                 }
+                if (staged.fetchRemove(id)) |kv| gpa.free(kv.value);
             },
             .snap_persist => {
                 const id = try r.int(u64);
@@ -1430,9 +1445,29 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                         const n_b = std.c.pread(fd, host_b.ptr, b_bytes, @intCast(4096 + a_bytes));
                         if (n == a_bytes and n_b == b_bytes) {
                             m.ctx.makeCurrent() catch continue;
-                            const sn_b = cuda.DeviceBuffer{ .d = m.ctx.d, .ptr = 0, .len = 0 };
-                            m.importExtent(base, at, host_b) catch continue;
-                            kept.put(gpa, id, sn_b) catch continue;
+                            // this rank's own state part on the device (restored by snap_restore as for a kept state);
+                            // the compressed rows stay staged: `base` is not where rank 0 places them (it places a
+                            // recalled state in fillOpen), so importing here wrote over other rows
+                            _ = base;
+                            var buf_a = cuda.DeviceBuffer.alloc(m.ctx.d, a_bytes) catch continue;
+                            m.ctx.d.check(m.ctx.d.api.cuMemcpyHtoD_v2(buf_a.ptr, host_a.ptr, a_bytes), "cuMemcpyHtoD") catch {
+                                buf_a.free();
+                                continue;
+                            };
+                            const rows = gpa.dupe(u8, host_b) catch {
+                                buf_a.free();
+                                continue;
+                            };
+                            staged.put(gpa, id, rows) catch {
+                                gpa.free(rows);
+                                buf_a.free();
+                                continue;
+                            };
+                            kept.put(gpa, id, buf_a) catch {
+                                if (staged.fetchRemove(id)) |kv| gpa.free(kv.value);
+                                buf_a.free();
+                                continue;
+                            };
                         }
                     }
                 }
@@ -1569,4 +1604,25 @@ test "a prompt with images does not cut in between another pass's pieces" {
     ln.fill = .{ .s = &long, .slot = 0, .len = 16, .replay = 0, .last_end = 0, .start = 8 };
     try std.testing.expectError(error.FillBusy, ln.prefillPart(&short, 1));
     try std.testing.expect(ln.paused == null and ln.fill.?.s == &long); // the pass in pieces stays as it was
+}
+
+test "a state read back from disk holds no rows until placed: placement keeps clear of other kept rows" {
+    var m: Model = undefined;
+    m.pool_cap = 1 << 20;
+    var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
+    defer ln.snaps.deinit(std.testing.allocator);
+    var rows: [1]u8 = .{0};
+    // A kept at the pool start; B read back from disk (staged, its base a placeholder 0)
+    var a: Snap = .{ .id = 0, .at = 12288, .base = 0, .end = 14336, .buf = undefined };
+    var b: Snap = .{ .id = 1, .at = 24576, .base = 0, .end = 0, .buf = undefined, .staged_b = &rows };
+    try ln.snaps.append(std.testing.allocator, &a);
+    try ln.snaps.append(std.testing.allocator, &b);
+    // B's placeholder rows never count: nothing is over A's tail on its account, and nothing writing there stales B
+    try std.testing.expect(!ln.keptOver(a.base + a.at, a.end, &a));
+    ln.staleOver(0, 30720, &a);
+    try std.testing.expect(!b.stale);
+    // B's placement (source null: it has no rows to keep) lands clear of A's rows, and A stays live
+    const base = try ln.placeKept(&.{}, 28672, null);
+    try std.testing.expect(base >= a.base + a.at);
+    try std.testing.expect(!a.stale);
 }

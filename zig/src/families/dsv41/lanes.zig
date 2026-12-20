@@ -575,13 +575,13 @@ pub const Lanes = struct {
                 // the Python lane's _place resumes "here" only in a free extent)
                 // a state read back from disk (staged) holds no rows in the pool yet: it always takes a free extent,
                 // never base 0 by default (importing there wrote over another kept state's rows)
-                moved = sn.staged_b != null or sn.base + size > m.pool_cap or clashes(taken[0..nt], sn.base, sn.base + size) or self.keptOver(sn.base + sn.at, sn.base + size, sn);
+                moved = (sn.staged_b != null and !ablate(.base0)) or sn.base + size > m.pool_cap or clashes(taken[0..nt], sn.base, sn.base + size) or self.keptOver(sn.base + sn.at, sn.base + size, sn);
             } else s.reuse_failed = true;
         }
         const source: ?*Snap = if (kept) |sn| (if (sn.staged_b != null) null else sn) else null;
         const base = if (kept != null and !moved) kept.?.base else try self.placeKept(taken[0..nt], size, source);
         // placeKept may grow the source in place when a separate copy cannot fit.
-        if (kept) |sn| moved = sn.staged_b != null or base != sn.base;
+        if (kept) |sn| moved = (sn.staged_b != null and !ablate(.base0)) or base != sn.base;
         if (s.cut_in > 0) {
             const resume_at: usize = if (kept) |sn| (if (moved and sn.stale) 0 else sn.at) else 0;
             if (len - resume_at > s.cut_in or lanes.Engine.picturesPast(s.images, resume_at)) {
@@ -1264,6 +1264,16 @@ fn ack(peer: link.Link, ok: bool) !void {
     try peer.send(&[_]u8{@intFromBool(ok)});
 }
 
+/// TF_DS_RECALL_ABLATE (attribution experiments only, never served): "base0" restores a recalled state at its
+/// placeholder base 0 as before 5ac7943105 (rank 0's placement fix off; both ranks import there); "nostate" makes rank 1
+/// skip restoring its own state part of a recalled state, as before 5ac7943105 (its kept buffer was a ptr-0 placeholder).
+const Ablation = enum { base0, nostate };
+
+fn ablate(a: Ablation) bool {
+    const v = std.mem.span(std.c.getenv("TF_DS_RECALL_ABLATE") orelse return false);
+    return std.mem.eql(u8, v, @tagName(a));
+}
+
 /// TF_DS_RECALL_FAULT (tests only): a follower refuses every snap_load ("load") or every restore of a state read back
 /// from disk ("restore"), as a failed allocation or copy would; rank 0 then prefills those prompts from 0.
 const RecallFault = enum { none, load, restore };
@@ -1315,6 +1325,7 @@ fn restoreHalf(gpa: std.mem.Allocator, m: *Model, kept: *std.AutoHashMapUnmanage
     if (rows) |r| {
         if (fault == .restore) return error.InjectedFault;
         try m.importExtent(to, at, r);
+        if (ablate(.nostate)) return; // as before 5ac7943105: rank 1 held no part of its own for a recalled state
     } else if (from != to) try m.copyExtent(from, to, at);
     try m.snapCopy(s, b.ptr, false);
 }
@@ -1357,6 +1368,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
     }
     const fault = recallFault();
     if (fault != .none) std.debug.print("{{\"recall_fault\": \"{s}\"}}\n", .{@tagName(fault)});
+    if (std.c.getenv("TF_DS_RECALL_ABLATE")) |v| std.debug.print("{{\"recall_ablate\": \"{s}\"}}\n", .{std.mem.span(v)});
     while (true) {
         // the next primitive, polled for 20 ms before the read blocks (rank 0 sends it a fraction of a millisecond
         // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame)

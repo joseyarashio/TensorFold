@@ -363,7 +363,10 @@ pub const Lanes = struct {
     /// Tells rank 1 to stop, then frees the host state (the model is the caller's).
     pub fn deinit(self: *Lanes) void {
         for (self.snaps.items) |sn| {
-            sn.buf.free();
+            // a state read back from disk and never placed has its parts on the host (its device buffer is unset)
+            if (sn.staged_a) |a| self.gpa.free(a);
+            if (sn.staged_b) |b| self.gpa.free(b);
+            if (sn.staged_a == null) sn.buf.free();
             self.gpa.destroy(sn);
         }
         self.snaps.deinit(self.gpa);

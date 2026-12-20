@@ -681,14 +681,20 @@ pub const Lanes = struct {
                 try self.flush();
             }
             var restored = true;
+            const recalled = sn.staged_b != null;
+            const t_r0 = m.now();
             self.restoreKept(sn, slot, base, size) catch |err| {
                 std.log.warn("dsv41: restoring a kept state of {d} tokens failed on rank 0 ({s}); the prompt runs from 0", .{ sn.at, @errorName(err) });
                 restored = false;
             };
+            const t_r1 = m.now();
             if (asked and !try peerAcks(m.followers())) {
                 std.log.warn("dsv41: a follower could not restore a kept state of {d} tokens; the prompt runs from 0", .{sn.at});
                 restored = false;
             }
+            // log only: how long a restore holds the scheduler (rank 0's own part, then the wait for the followers' acks);
+            // a recalled state imports its rows here on every rank
+            std.log.info("dsv41: restore {d} tokens ({s}) rank0 {d} us, follower wait {d} us", .{ sn.at, if (recalled) "recalled" else if (base != sn.base) "copied" else "in place", (t_r1 - t_r0) / 1000, (m.now() - t_r1) / 1000 });
             if (restored) {
                 start = sn.at;
                 s.cached = @intCast(sn.at);

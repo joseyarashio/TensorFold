@@ -1264,6 +1264,17 @@ fn ack(peer: link.Link, ok: bool) !void {
     try peer.send(&[_]u8{@intFromBool(ok)});
 }
 
+/// A follower's held prompt states (log only): its kept parts on the device, its staged rows on the host, and their bytes.
+fn heldNote(kept: *const std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer), staged: *const std.AutoHashMapUnmanaged(u64, []u8)) void {
+    var dev: usize = 0;
+    var ki = kept.valueIterator();
+    while (ki.next()) |b| dev += b.len;
+    var host: usize = 0;
+    var si = staged.valueIterator();
+    while (si.next()) |b| host += b.len;
+    std.debug.print("{{\"rank1_held\": {{\"kept\": {d}, \"kept_mib\": {d}, \"staged\": {d}, \"staged_mib\": {d}}}}}\n", .{ kept.count(), dev >> 20, staged.count(), host >> 20 });
+}
+
 /// TF_DS_RECALL_FAULT (tests only): a follower refuses every snap_load ("load") or every restore of a state read back
 /// from disk ("restore"), as a failed allocation or copy would; rank 0 then prefills those prompts from 0.
 const RecallFault = enum { none, load, restore };
@@ -1355,6 +1366,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
         while (si.next()) |b| gpa.free(b.*);
         staged.deinit(gpa);
     }
+    var drops: u64 = 0;
     const fault = recallFault();
     if (fault != .none) std.debug.print("{{\"recall_fault\": \"{s}\"}}\n", .{@tagName(fault)});
     while (true) {
@@ -1511,6 +1523,8 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                     if (b.ptr != 0) b.free();
                 }
                 if (staged.fetchRemove(id)) |kv| gpa.free(kv.value);
+                drops += 1;
+                if (drops % 16 == 0) heldNote(&kept, &staged); // a leak shows as counts that only grow
             },
             .snap_persist => {
                 const id = try r.int(u64);

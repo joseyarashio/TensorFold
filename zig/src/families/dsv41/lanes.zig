@@ -1185,15 +1185,20 @@ pub const Lanes = struct {
             .staged_a = host_a_dupe,
             .staged_b = staged_b,
         };
+        var held = true;
         if (asked) {
-            const held = try peerAcks(self.m.followers());
+            held = try peerAcks(self.m.followers());
             answered = true;
-            if (!held) {
-                std.log.warn("dsv41: a follower could not read back the learned {d} tokens; they are not recalled", .{at});
-                return error.SnapshotRead;
-            }
         }
         try self.snaps.append(self.gpa, sn);
+        if (!held) {
+            // a follower's failure (its memory, its copy) says nothing of the files: the state comes back stale, so the
+            // prompt runs from 0 and the cache drops it, and the learned files stay for a later recall (a read error
+            // would forget them)
+            std.log.warn("dsv41: a follower could not read back the learned {d} tokens; the prompt runs from 0", .{at});
+            sn.stale = true;
+            self.dropOnPeers(id);
+        }
         return sn;
     }
 

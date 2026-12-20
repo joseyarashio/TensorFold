@@ -666,22 +666,10 @@ pub const Lanes = struct {
         const replay = len -| m.cfg.window;
         var start: usize = 0;
         if (kept) |sn| {
-            if (sn.staged_a) |staged_a_bytes| {
-                sn.buf = try cuda.DeviceBuffer.alloc(m.ctx.d, staged_a_bytes.len);
-                try m.ctx.d.check(m.ctx.d.api.cuMemcpyHtoD_v2(sn.buf.ptr, staged_a_bytes.ptr, staged_a_bytes.len), "cuMemcpyHtoD");
-                gpa.free(staged_a_bytes);
-                sn.staged_a = null;
-            }
-            if (sn.staged_b) |staged| {
-                try m.importExtent(base, sn.at, staged);
-                gpa.free(staged);
-                sn.staged_b = null;
-                sn.base = base;
-                sn.end = base + size;
-            } else if (base != sn.base) {
-                try m.copyExtent(sn.base, base, sn.at);
-            }
-            if (try self.begin(.snap_restore)) {
+            // the followers restore their parts while this rank restores its own; each answers whether it did, and a
+            // state any rank could not restore is not resumed: the prompt runs from 0 on every rank (fail closed)
+            const asked = try self.begin(.snap_restore);
+            if (asked) {
                 try self.wire.int(gpa, u64, sn.id);
                 try self.wire.int(gpa, u32, @intCast(slot));
                 try self.wire.int(gpa, u64, sn.base);
@@ -689,14 +677,56 @@ pub const Lanes = struct {
                 try self.wire.int(gpa, u64, sn.at);
                 try self.flush();
             }
-            try m.snapCopy(slot, sn.buf.ptr, false);
-            start = sn.at;
-            s.cached = @intCast(sn.at);
+            var restored = true;
+            self.restoreKept(sn, slot, base, size) catch |err| {
+                std.log.warn("dsv41: restoring a kept state of {d} tokens failed on rank 0 ({s}); the prompt runs from 0", .{ sn.at, @errorName(err) });
+                restored = false;
+            };
+            if (asked and !try peerAcks(m.followers())) {
+                std.log.warn("dsv41: a follower could not restore a kept state of {d} tokens; the prompt runs from 0", .{sn.at});
+                restored = false;
+            }
+            if (restored) {
+                start = sn.at;
+                s.cached = @intCast(sn.at);
+            } else {
+                // its rows are not whole on every rank: the state goes stale, and the pass writes this extent from 0
+                if (sn.staged_b) |b| gpa.free(b);
+                sn.staged_b = null;
+                self.staleOver(base, base + size, null);
+                sn.stale = true;
+                s.reuse_failed = true;
+            }
         }
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
         const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
         self.fill = .{ .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start };
+    }
+
+    /// This rank's part of a kept state restored into slot `slot` and the extent at `base`: a state read back from disk
+    /// has its own part and compressed rows on the host until now; a kept one moves its rows when `base` is elsewhere.
+    fn restoreKept(self: *Lanes, sn: *Snap, slot: usize, base: usize, size: usize) !void {
+        const m = self.m;
+        const gpa = self.gpa;
+        if (sn.staged_a) |staged_a_bytes| {
+            var buf = try cuda.DeviceBuffer.alloc(m.ctx.d, staged_a_bytes.len);
+            errdefer buf.free();
+            try m.ctx.d.check(m.ctx.d.api.cuMemcpyHtoD_v2(buf.ptr, staged_a_bytes.ptr, staged_a_bytes.len), "cuMemcpyHtoD");
+            sn.buf = buf;
+            gpa.free(staged_a_bytes);
+            sn.staged_a = null;
+        }
+        if (sn.staged_b) |staged| {
+            try m.importExtent(base, sn.at, staged);
+            gpa.free(staged);
+            sn.staged_b = null;
+            sn.base = base;
+            sn.end = base + size;
+        } else if (base != sn.base) {
+            try m.copyExtent(sn.base, base, sn.at);
+        }
+        try m.snapCopy(slot, sn.buf.ptr, false);
     }
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
@@ -1031,6 +1061,8 @@ pub const Lanes = struct {
         const self = of(ptr);
         const sn: *Snap = @ptrCast(@alignCast(saved));
         if (sn.stale) return error.SnapshotStale;
+        // a state read back from disk and not yet placed holds no rows in the pool (and is on disk already)
+        if (sn.staged_b != null or sn.staged_a != null) return error.SnapshotNotPlaced;
         try self.m.ctx.makeCurrent();
 
         // 1. Tell Rank 1 to write its local NVMe half
@@ -1104,6 +1136,27 @@ pub const Lanes = struct {
         var n = std.c.pread(fd, std.mem.sliceAsBytes(&header).ptr, 4096, 0);
         if (n != 4096 or header[0] != DSKV_MAGIC or header[1] != DSKV_VERSION or header[4] != at) return error.SnapshotRead;
 
+        // the followers read their halves while this rank reads its own; each answers whether it holds its half, and
+        // a state a rank does not hold is not recalled (rank 0 resumes only states every rank keeps)
+        const id = self.next_snap;
+        self.next_snap += 1;
+        const asked = try self.begin(.snap_load);
+        if (asked) {
+            try self.wire.int(self.gpa, u64, id);
+            try self.wire.int(self.gpa, u64, key);
+            try self.wire.int(self.gpa, u32, at);
+            try self.wire.int(self.gpa, u64, 0);
+            try self.wire.int(self.gpa, u32, @intCast(dir.len));
+            try self.wire.buf.appendSlice(self.gpa, dir);
+            try self.flush();
+        }
+        var answered = false;
+        errdefer if (asked) {
+            // every follower answers once, held or not; then any half one holds goes
+            if (!answered) _ = peerAcks(self.m.followers()) catch false;
+            self.dropOnPeers(id);
+        };
+
         const staged_b = try self.gpa.alloc(u8, b_bytes);
         errdefer self.gpa.free(staged_b);
 
@@ -1121,7 +1174,7 @@ pub const Lanes = struct {
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
         sn.* = .{
-            .id = self.next_snap,
+            .id = id,
             .at = at,
             .base = 0,
             .end = 0,
@@ -1129,20 +1182,24 @@ pub const Lanes = struct {
             .staged_a = host_a_dupe,
             .staged_b = staged_b,
         };
-        try self.snaps.append(self.gpa, sn);
-        self.next_snap += 1;
-
-        // Tell Rank 1 to load its half into its matching snap id
-        if (try self.begin(.snap_load)) {
-            try self.wire.int(self.gpa, u64, sn.id);
-            try self.wire.int(self.gpa, u64, key);
-            try self.wire.int(self.gpa, u32, at);
-            try self.wire.int(self.gpa, u64, sn.base);
-            try self.wire.int(self.gpa, u32, @intCast(dir.len));
-            try self.wire.buf.appendSlice(self.gpa, dir);
-            try self.flush();
+        if (asked) {
+            const held = try peerAcks(self.m.followers());
+            answered = true;
+            if (!held) {
+                std.log.warn("dsv41: a follower could not read back the learned {d} tokens; they are not recalled", .{at});
+                return error.SnapshotRead;
+            }
         }
+        try self.snaps.append(self.gpa, sn);
         return sn;
+    }
+
+    /// The followers free what they hold of state `id` (a recall that did not complete on every rank).
+    fn dropOnPeers(self: *Lanes, id: u64) void {
+        if (self.begin(.snap_drop) catch false) {
+            self.wire.int(self.gpa, u64, id) catch {};
+            self.flush() catch |err| std.log.err("dsv41: rank 1 kept a dropped prompt state: {s}", .{@errorName(err)});
+        }
     }
 
     pub fn snapForgetFn(ptr: *anyopaque, dir: [:0]const u8, key: u64) void {
@@ -1181,6 +1238,79 @@ pub fn survivals(conf: []const f32, out: []f64) void {
     }
 }
 
+/// Each follower's answer to a primitive every rank must complete (snap_load, snap_restore): one frame of one byte,
+/// 1 when it did. True when all did; every follower's answer is read either way (the links stay in step).
+fn peerAcks(links: []const ?link.Link) !bool {
+    var all = true;
+    for (links) |l| {
+        var b: [1]u8 = undefined;
+        const got = try l.?.recv(&b);
+        if (got.len != 1) return error.BadFrame;
+        if (got[0] != 1) all = false;
+    }
+    return all;
+}
+
+/// A follower's answer to rank 0 (peerAcks).
+fn ack(peer: link.Link, ok: bool) !void {
+    try peer.send(&[_]u8{@intFromBool(ok)});
+}
+
+/// TF_DS_RECALL_FAULT (tests only): a follower refuses every snap_load ("load") or every restore of a state read back
+/// from disk ("restore"), as a failed allocation or copy would; rank 0 then prefills those prompts from 0.
+const RecallFault = enum { none, load, restore };
+
+fn recallFault() RecallFault {
+    const v = std.mem.span(std.c.getenv("TF_DS_RECALL_FAULT") orelse return .none);
+    if (std.mem.eql(u8, v, "load")) return .load;
+    if (std.mem.eql(u8, v, "restore")) return .restore;
+    return .none;
+}
+
+/// A follower's half of a state rank 0 read back from disk: its own part on the device (kept, as snap_save's) and
+/// its compressed rows staged on the host until snap_restore names their extent.
+fn loadHalf(gpa: std.mem.Allocator, m: *Model, kept: *std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer), staged: *std.AutoHashMapUnmanaged(u64, []u8), id: u64, key: u64, at: u32, dir: []const u8, fault: RecallFault) !void {
+    if (fault == .load) return error.InjectedFault;
+    if (kept.contains(id) or staged.contains(id)) return error.DuplicateSnapshot;
+    try m.ctx.makeCurrent();
+    var p_buf: [1100]u8 = undefined;
+    const file = try snapPath(&p_buf, dir, key, 1);
+    const fd = std.c.open(file, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.SnapshotRead;
+    defer _ = std.c.close(fd);
+    const a_bytes = m.snapBytes();
+    const b_bytes = model.Model.planeBBytes(at);
+    var header: [1024]u32 = undefined;
+    if (std.c.pread(fd, std.mem.sliceAsBytes(&header).ptr, 4096, 0) != 4096 or header[0] != DSKV_MAGIC or header[1] != DSKV_VERSION or header[4] != at) return error.SnapshotRead;
+    const host_a = try gpa.alloc(u8, a_bytes);
+    defer gpa.free(host_a);
+    const rows = try gpa.alloc(u8, b_bytes);
+    errdefer gpa.free(rows);
+    if (std.c.pread(fd, host_a.ptr, a_bytes, 4096) != a_bytes) return error.SnapshotRead;
+    if (std.c.pread(fd, rows.ptr, b_bytes, @intCast(4096 + a_bytes)) != b_bytes) return error.SnapshotRead;
+    var buf_a = try cuda.DeviceBuffer.alloc(m.ctx.d, a_bytes);
+    errdefer buf_a.free();
+    try m.ctx.d.check(m.ctx.d.api.cuMemcpyHtoD_v2(buf_a.ptr, host_a.ptr, a_bytes), "cuMemcpyHtoD");
+    try kept.ensureUnusedCapacity(gpa, 1);
+    try staged.ensureUnusedCapacity(gpa, 1);
+    kept.putAssumeCapacity(id, buf_a);
+    staged.putAssumeCapacity(id, rows);
+}
+
+/// A follower's part of kept state `id` into slot `s`: a state read back from disk imports its staged rows at `to`
+/// (where rank 0 placed it); a kept one copies its rows there when it moved. Its staged rows go either way.
+fn restoreHalf(gpa: std.mem.Allocator, m: *Model, kept: *std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer), staged: *std.AutoHashMapUnmanaged(u64, []u8), id: u64, s: usize, from: usize, to: usize, at: usize, fault: RecallFault) !void {
+    const rows: ?[]u8 = if (staged.fetchRemove(id)) |kv| kv.value else null;
+    defer if (rows) |b| gpa.free(b);
+    const b = kept.get(id) orelse return error.UnknownSnapshot;
+    if (b.ptr == 0) return error.UnknownSnapshot; // no part of its own on this rank: not restorable
+    if (rows) |r| {
+        if (fault == .restore) return error.InjectedFault;
+        try m.importExtent(to, at, r);
+    } else if (from != to) try m.copyExtent(from, to, at);
+    try m.snapCopy(s, b.ptr, false);
+}
+
 /// A primitive this rank refused: rank 0 runs the same one on the same inputs and refuses it at the same step (its
 /// request ends with the error), so the follower reports it and takes the next frame instead of ending.
 fn refused(err: anyerror) void {
@@ -1217,6 +1347,8 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
         while (si.next()) |b| gpa.free(b.*);
         staged.deinit(gpa);
     }
+    const fault = recallFault();
+    if (fault != .none) std.debug.print("{{\"recall_fault\": \"{s}\"}}\n", .{@tagName(fault)});
     while (true) {
         // the next primitive, polled for 20 ms before the read blocks (rank 0 sends it a fraction of a millisecond
         // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame)
@@ -1356,12 +1488,13 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                 const from: usize = @intCast(try r.int(u64));
                 const to: usize = @intCast(try r.int(u64));
                 const at: usize = @intCast(try r.int(u64));
-                const b = kept.get(id) orelse return error.UnknownSnapshot; // rank 0 restores only states both ranks keep
-                if (staged.fetchRemove(id)) |kv| { // read back from disk: its rows go where rank 0 placed them
-                    m.importExtent(to, at, kv.value) catch |err| refused(err);
-                    gpa.free(kv.value);
-                } else if (from != to and b.ptr != 0) m.copyExtent(from, to, at) catch |err| refused(err);
-                if (b.ptr != 0) m.snapCopy(s, b.ptr, false) catch |err| refused(err);
+                // rank 0 resumes the state only when every rank restored its part (else every rank prefills from 0)
+                restoreHalf(gpa, m, &kept, &staged, id, s, from, to, at, fault) catch |err| {
+                    refused(err);
+                    try ack(peer, false);
+                    continue;
+                };
+                try ack(peer, true);
             },
             .snap_drop => {
                 const id = try r.int(u64);
@@ -1421,56 +1554,16 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                 const id = try r.int(u64);
                 const key = try r.int(u64);
                 const at = try r.int(u32);
-                const base: usize = @intCast(try r.int(u64));
+                _ = try r.int(u64); // a placeholder: rank 0 places a recalled state in fillOpen (snap_restore's `to`)
                 const dir_len = try r.int(u32);
                 const dir = r.rest()[0..dir_len];
-                m.ctx.makeCurrent() catch continue;
-
-                var p_buf: [1100]u8 = undefined;
-                const file = snapPath(&p_buf, dir, key, 1) catch continue;
-                const fd = std.c.open(file, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-                if (fd >= 0) {
-                    defer _ = std.c.close(fd);
-                    const a_bytes = m.snapBytes();
-                    const b_bytes = model.Model.planeBBytes(at);
-                    var header: [1024]u32 = undefined;
-                    var n = std.c.pread(fd, std.mem.sliceAsBytes(&header).ptr, 4096, 0);
-                    if (n == 4096 and header[0] == DSKV_MAGIC and header[1] == DSKV_VERSION and header[4] == at) {
-                        const host_a = gpa.alloc(u8, a_bytes) catch continue;
-                        defer gpa.free(host_a);
-                        const host_b = gpa.alloc(u8, b_bytes) catch continue;
-                        defer gpa.free(host_b);
-
-                        n = std.c.pread(fd, host_a.ptr, a_bytes, 4096);
-                        const n_b = std.c.pread(fd, host_b.ptr, b_bytes, @intCast(4096 + a_bytes));
-                        if (n == a_bytes and n_b == b_bytes) {
-                            m.ctx.makeCurrent() catch continue;
-                            // this rank's own state part on the device (restored by snap_restore as for a kept state);
-                            // the compressed rows stay staged: `base` is not where rank 0 places them (it places a
-                            // recalled state in fillOpen), so importing here wrote over other rows
-                            _ = base;
-                            var buf_a = cuda.DeviceBuffer.alloc(m.ctx.d, a_bytes) catch continue;
-                            m.ctx.d.check(m.ctx.d.api.cuMemcpyHtoD_v2(buf_a.ptr, host_a.ptr, a_bytes), "cuMemcpyHtoD") catch {
-                                buf_a.free();
-                                continue;
-                            };
-                            const rows = gpa.dupe(u8, host_b) catch {
-                                buf_a.free();
-                                continue;
-                            };
-                            staged.put(gpa, id, rows) catch {
-                                gpa.free(rows);
-                                buf_a.free();
-                                continue;
-                            };
-                            kept.put(gpa, id, buf_a) catch {
-                                if (staged.fetchRemove(id)) |kv| gpa.free(kv.value);
-                                buf_a.free();
-                                continue;
-                            };
-                        }
-                    }
-                }
+                // rank 0 recalls the state only when every rank holds its half (it waits for this answer)
+                loadHalf(gpa, m, &kept, &staged, id, key, at, dir, fault) catch |err| {
+                    refused(err);
+                    try ack(peer, false);
+                    continue;
+                };
+                try ack(peer, true);
             },
             .snap_forget => {
                 const key = try r.int(u64);
@@ -1625,4 +1718,60 @@ test "a state read back from disk holds no rows until placed: placement keeps cl
     const base = try ln.placeKept(&.{}, 28672, null);
     try std.testing.expect(base >= a.base + a.at);
     try std.testing.expect(!a.stale);
+}
+
+test "followers answer a recall or a restore: one refusal makes rank 0 run the prompt from 0, every answer is read" {
+    var a: [2]c_int = undefined;
+    var b: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &a));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &b));
+    defer for ([_]c_int{ a[0], a[1], b[0], b[1] }) |fd| {
+        _ = std.c.close(fd);
+    };
+    const r0 = [_]?link.Link{ .{ .fd = a[0] }, .{ .fd = b[0] } }; // rank 0's ends
+    try ack(.{ .fd = a[1] }, true);
+    try ack(.{ .fd = b[1] }, true);
+    try std.testing.expect(try peerAcks(&r0));
+    try ack(.{ .fd = a[1] }, false);
+    try ack(.{ .fd = b[1] }, true);
+    try std.testing.expect(!try peerAcks(&r0));
+    // both answers were read: the next ones are the next primitive's
+    try ack(.{ .fd = a[1] }, true);
+    try ack(.{ .fd = b[1] }, true);
+    try std.testing.expect(try peerAcks(&r0));
+}
+
+test "a follower refuses a recalled half it cannot hold (injected fault, duplicate id) and keeps nothing of it" {
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    var kept: std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer) = .empty;
+    defer kept.deinit(gpa);
+    var staged: std.AutoHashMapUnmanaged(u64, []u8) = .empty;
+    defer staged.deinit(gpa);
+    try std.testing.expectError(error.InjectedFault, loadHalf(gpa, &m, &kept, &staged, 7, 1, 2048, "/nonexistent", .load));
+    try std.testing.expectEqual(@as(u32, 0), kept.count() + staged.count());
+    try kept.put(gpa, 7, .{ .d = undefined, .ptr = 0, .len = 0 });
+    try std.testing.expectError(error.DuplicateSnapshot, loadHalf(gpa, &m, &kept, &staged, 7, 1, 2048, "/nonexistent", .none));
+    try std.testing.expectEqual(@as(u32, 0), staged.count());
+}
+
+test "a follower's restore of a state it holds no part of is refused, and its staged rows go" {
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    var kept: std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer) = .empty;
+    defer kept.deinit(gpa);
+    var staged: std.AutoHashMapUnmanaged(u64, []u8) = .empty;
+    defer staged.deinit(gpa);
+    // unknown id
+    try std.testing.expectError(error.UnknownSnapshot, restoreHalf(gpa, &m, &kept, &staged, 3, 0, 0, 0, 2048, .none));
+    // staged rows of an id with no device part of its own: refused, rows freed (testing.allocator checks the leak)
+    try staged.put(gpa, 4, try gpa.alloc(u8, 16));
+    try std.testing.expectError(error.UnknownSnapshot, restoreHalf(gpa, &m, &kept, &staged, 4, 0, 0, 4096, 2048, .none));
+    try std.testing.expectEqual(@as(u32, 0), staged.count());
+    // an injected restore fault on a recalled state: refused, rows freed, its part stays kept until snap_drop
+    try kept.put(gpa, 5, .{ .d = undefined, .ptr = 1, .len = 0 });
+    try staged.put(gpa, 5, try gpa.alloc(u8, 16));
+    try std.testing.expectError(error.InjectedFault, restoreHalf(gpa, &m, &kept, &staged, 5, 0, 0, 4096, 2048, .restore));
+    try std.testing.expectEqual(@as(u32, 0), staged.count());
+    try std.testing.expect(kept.contains(5));
 }

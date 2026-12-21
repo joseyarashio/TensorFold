@@ -1043,6 +1043,7 @@ pub const Lanes = struct {
         errdefer sn.buf.free();
         try self.snaps.append(self.gpa, sn);
         self.next_snap += 1;
+        ownNote(0, '+', sn.id, self.snaps.items.len);
         if (try self.begin(.snap_save)) {
             try self.wire.int(self.gpa, u64, sn.id);
             try self.wire.int(self.gpa, u32, @intCast(l.slot));
@@ -1061,6 +1062,7 @@ pub const Lanes = struct {
         const sn: *Snap = @ptrCast(@alignCast(saved));
         const i = std.mem.indexOfScalar(*Snap, self.snaps.items, sn) orelse return;
         _ = self.snaps.orderedRemove(i);
+        ownNote(0, '-', sn.id, self.snaps.items.len);
         self.sendDrop(sn.id);
         if (sn.staged_a) |a| self.gpa.free(a);
         if (sn.staged_b) |b| self.gpa.free(b);
@@ -1204,6 +1206,7 @@ pub const Lanes = struct {
             std.log.info("dsv41: recall {d} tokens: follower load wait {d} us", .{ at, (self.m.now() - t_w) / 1000 });
         }
         try self.snaps.append(self.gpa, sn);
+        ownNote(0, '+', sn.id, self.snaps.items.len);
         if (!held) {
             // a follower's failure (its memory, its copy) says nothing of the files: the state comes back stale, so the
             // prompt runs from 0 and the cache drops it, and the learned files stay for a later recall (a read error
@@ -1296,6 +1299,13 @@ fn ack(peer: link.Link, ok: bool) !void {
 }
 
 /// A follower's held prompt states (log only): its kept parts on the device, its staged rows on the host, and their bytes.
+/// Log only: one line per change of the states a rank holds (rank 0's cache entries, a follower's parts), by id. rank 0
+/// and a follower log the same ids, so the ownership check compares the two sets at any matched point, not counts.
+/// op '+' kept, '-' dropped, '~' a drop of an id this rank does not hold.
+fn ownNote(rank: u8, op: u8, id: u64, n: usize) void {
+    std.debug.print("{{\"own\": {{\"r\": {d}, \"op\": \"{c}\", \"id\": {d}, \"n\": {d}}}}}\n", .{ rank, op, id, n });
+}
+
 fn heldNote(kept: *const std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer), staged: *const std.AutoHashMapUnmanaged(u64, []u8)) void {
     var dev: usize = 0;
     var ki = kept.valueIterator();
@@ -1557,6 +1567,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                     continue;
                 };
                 try kept.put(gpa, id, b);
+                ownNote(1, '+', id, kept.count());
             },
             .snap_restore => {
                 const id = try r.int(u64);
@@ -1582,7 +1593,8 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                 if (kept.fetchRemove(id)) |kv| {
                     var b = kv.value;
                     if (b.ptr != 0) b.free();
-                }
+                    ownNote(1, '-', id, kept.count());
+                } else ownNote(1, '~', id, kept.count()); // a drop of a state this rank holds no part of
                 if (staged.fetchRemove(id)) |kv| gpa.free(kv.value);
                 drops += 1;
                 heldNote(&kept, &staged); // every drop (log only): a leak shows as counts that outgrow rank 0's states
@@ -1646,6 +1658,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                     try ack(peer, false);
                     continue;
                 };
+                ownNote(1, '+', id, kept.count());
                 try ack(peer, true);
             },
             .snap_forget => {

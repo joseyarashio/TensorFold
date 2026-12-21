@@ -52,7 +52,41 @@ pub const Fan = struct {
         } else {
             f.links[0] = try Link.connect(io, ip, port + @as(u16, @intCast(rank - 1)), 300);
         }
+        try f.handshake(rank);
         return f;
+    }
+
+    /// The lane wire's version, checked once per link before anything else: a rank 0 and a follower built from
+    /// different wire versions (e.g. one that answers snap_load/snap_restore and one that does not) refuse to start
+    /// instead of waiting forever for an answer or reading a stray byte as a frame. Bump on any change to the frames
+    /// rank 0 and a follower exchange (lanes.Kind, their fields, or an answer).
+    pub const wire_version: u32 = 2; // 2: followers answer snap_load and snap_restore (p24-ack)
+
+    fn handshake(f: *const Fan, rank: u32) !void {
+        const magic: u32 = 0x57565344; // "DSVW"
+        var mine: [8]u8 = undefined;
+        std.mem.writeInt(u32, mine[0..4], magic, .little);
+        std.mem.writeInt(u32, mine[4..8], wire_version, .little);
+        if (rank == 0) {
+            for (f.links) |l| if (l) |x| {
+                try x.send(&mine);
+                try checkPeer(x);
+            };
+        } else {
+            const x = f.links[0].?;
+            try checkPeer(x);
+            try x.send(&mine);
+        }
+    }
+
+    fn checkPeer(x: Link) !void {
+        var buf: [8]u8 = undefined;
+        const got = try x.recv(&buf);
+        const theirs: u32 = if (got.len == 8 and std.mem.readInt(u32, got[0..4], .little) == 0x57565344) std.mem.readInt(u32, got[4..8], .little) else 1;
+        if (theirs != wire_version) {
+            std.debug.print("dsv41: the peer rank speaks lane wire version {d}, this one {d}: build both ranks from the same commit\n", .{ theirs, wire_version });
+            return error.WireVersionMismatch;
+        }
     }
 
     pub fn close(f: *Fan) void {
@@ -253,4 +287,31 @@ test "a node's split: TP over two, the 2D split over four" {
     try std.testing.expectEqual(plan.Split{ .rank = 0, .world = 2, .pair = 1 }, try split(2, 4));
     try std.testing.expectEqual(plan.Split{ .rank = 1, .world = 2, .pair = 1 }, try split(3, 4));
     try std.testing.expectError(error.UnsupportedWorld, split(0, 3));
+}
+
+test "ranks built from different lane wire versions refuse to link" {
+    var a: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &a));
+    defer for (a) |fd| {
+        _ = std.c.close(fd);
+    };
+    // a follower that speaks an older wire (no handshake: its first frame is NCCL's id) is refused by rank 0
+    const old_follower: Link = .{ .fd = a[1] };
+    var id: [128]u8 = @splat(7);
+    try old_follower.send(&id);
+    try std.testing.expectError(error.FrameTooLong, Fan.checkPeer(.{ .fd = a[0] }));
+    // the same version links
+    var b: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &b));
+    defer for (b) |fd| {
+        _ = std.c.close(fd);
+    };
+    var mine: [8]u8 = undefined;
+    std.mem.writeInt(u32, mine[0..4], 0x57565344, .little);
+    std.mem.writeInt(u32, mine[4..8], Fan.wire_version, .little);
+    try (Link{ .fd = b[1] }).send(&mine);
+    try Fan.checkPeer(.{ .fd = b[0] });
+    std.mem.writeInt(u32, mine[4..8], Fan.wire_version + 1, .little);
+    try (Link{ .fd = b[1] }).send(&mine);
+    try std.testing.expectError(error.WireVersionMismatch, Fan.checkPeer(.{ .fd = b[0] }));
 }

@@ -1585,7 +1585,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                 }
                 if (staged.fetchRemove(id)) |kv| gpa.free(kv.value);
                 drops += 1;
-                if (drops % 16 == 0) heldNote(&kept, &staged); // a leak shows as counts that only grow
+                heldNote(&kept, &staged); // every drop (log only): a leak shows as counts that outgrow rank 0's states
             },
             .snap_persist => {
                 const id = try r.int(u64);

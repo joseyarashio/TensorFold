@@ -690,7 +690,7 @@ pub const Lanes = struct {
                 restored = false;
             };
             const t_r1 = m.now();
-            if (asked and !try peerAcks(m.followers())) {
+            if (asked and !(peerAcks(m.followers()) catch |err| linkLost(err))) {
                 std.log.warn("dsv41: a follower could not restore a kept state of {d} tokens; the prompt runs from 0", .{sn.at});
                 restored = false;
             }
@@ -1058,10 +1058,7 @@ pub const Lanes = struct {
         const sn: *Snap = @ptrCast(@alignCast(saved));
         const i = std.mem.indexOfScalar(*Snap, self.snaps.items, sn) orelse return;
         _ = self.snaps.orderedRemove(i);
-        if (self.begin(.snap_drop) catch false) {
-            self.wire.int(self.gpa, u64, sn.id) catch {};
-            self.flush() catch |err| std.log.err("dsv41: rank 1 kept a dropped prompt state: {s}", .{@errorName(err)});
-        }
+        self.sendDrop(sn.id);
         if (sn.staged_a) |a| self.gpa.free(a);
         if (sn.staged_b) |b| self.gpa.free(b);
         if (sn.staged_a == null) sn.buf.free();
@@ -1164,8 +1161,9 @@ pub const Lanes = struct {
         }
         var answered = false;
         errdefer if (asked) {
-            // every follower answers once, held or not; then any half one holds goes
-            if (!answered) _ = peerAcks(self.m.followers()) catch false;
+            // every follower answers once, held or not (read here unless the answers were already taken or tried);
+            // then any half one holds goes
+            if (!answered) _ = peerAcks(self.m.followers()) catch |err| linkLost(err);
             self.dropOnPeers(id);
         };
 
@@ -1197,8 +1195,8 @@ pub const Lanes = struct {
         var held = true;
         if (asked) {
             const t_w = self.m.now();
-            held = try peerAcks(self.m.followers());
-            answered = true;
+            answered = true; // a failed read is never retried (the errdefer would wait for an answer already consumed)
+            held = peerAcks(self.m.followers()) catch |err| linkLost(err);
             // log only: how long rank 0 waits for the followers' halves after reading its own (a recall's added sync)
             std.log.info("dsv41: recall {d} tokens: follower load wait {d} us", .{ at, (self.m.now() - t_w) / 1000 });
         }
@@ -1216,10 +1214,19 @@ pub const Lanes = struct {
 
     /// The followers free what they hold of state `id` (a recall that did not complete on every rank).
     fn dropOnPeers(self: *Lanes, id: u64) void {
-        if (self.begin(.snap_drop) catch false) {
-            self.wire.int(self.gpa, u64, id) catch {};
-            self.flush() catch |err| std.log.err("dsv41: rank 1 kept a dropped prompt state: {s}", .{@errorName(err)});
-        }
+        self.sendDrop(id);
+    }
+
+    /// snap_drop to the followers: the whole frame, or the link is lost (a half-built frame after `begin` took its step
+    /// would put the ranks out of step; a drop that cannot be sent leaves a follower's state rank 0 no longer tracks)
+    fn sendDrop(self: *Lanes, id: u64) void {
+        const sent = blk: {
+            if (!(self.begin(.snap_drop) catch |err| break :blk err)) return;
+            self.wire.int(self.gpa, u64, id) catch |err| break :blk err;
+            self.flush() catch |err| break :blk err;
+            return;
+        };
+        linkLost(sent);
     }
 
     pub fn snapForgetFn(ptr: *anyopaque, dir: [:0]const u8, key: u64) void {
@@ -1269,6 +1276,15 @@ fn peerAcks(links: []const ?link.Link) !bool {
         if (got[0] != 1) all = false;
     }
     return all;
+}
+
+/// The link to a follower broke or went out of step while the ranks were mid-primitive (an answer could not be read, a
+/// frame could not be sent whole): the ranks' states are no longer known to match, so this rank stops instead of serving
+/// on (the container restarts, rank 1 follows it, and the cluster watchdog checks the pair). Recoverable failures (a
+/// follower's negative answer, a rank's own failed restore) never come here: they run the prompt from 0.
+fn linkLost(err: anyerror) noreturn {
+    std.log.err("dsv41: the lane link to a follower failed mid-primitive ({s}); stopping so the pair restarts in step", .{@errorName(err)});
+    std.process.exit(70);
 }
 
 /// A follower's answer to rank 0 (peerAcks).
@@ -1771,9 +1787,10 @@ test "followers answer a recall or a restore: one refusal makes rank 0 run the p
     try ack(.{ .fd = b[1] }, true);
     try std.testing.expect(try peerAcks(&r0));
     try ack(.{ .fd = a[1] }, false);
-    try ack(.{ .fd = b[1] }, true);
+    try ack(.{ .fd = b[1] }, false);
     try std.testing.expect(!try peerAcks(&r0));
-    // both answers were read: the next ones are the next primitive's
+    // both answers were read (an early return would leave the second false for the next round): the next ones are
+    // the next primitive's
     try ack(.{ .fd = a[1] }, true);
     try ack(.{ .fd = b[1] }, true);
     try std.testing.expect(try peerAcks(&r0));
@@ -1812,4 +1829,18 @@ test "a follower's restore of a state it holds no part of is refused, and its st
     try std.testing.expectError(error.InjectedFault, restoreHalf(gpa, &m, &kept, &staged, 5, 0, 0, 4096, 2048, .restore));
     try std.testing.expectEqual(@as(u32, 0), staged.count());
     try std.testing.expect(kept.contains(5));
+}
+
+test "a malformed answer is an error (the caller treats the link as lost), not a negative answer" {
+    var a: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &a));
+    defer for (a) |fd| {
+        _ = std.c.close(fd);
+    };
+    const r0 = [_]?link.Link{.{ .fd = a[0] }};
+    try (link.Link{ .fd = a[1] }).send(&[_]u8{ 1, 1 });
+    try std.testing.expectError(error.FrameTooLong, peerAcks(&r0));
+    _ = std.c.close(a[1]);
+    a[1] = -1;
+    try std.testing.expectError(error.PeerDown, peerAcks(&r0));
 }

@@ -276,7 +276,10 @@ const Lane = struct {
 extern "c" fn exp(x: f64) f64;
 
 pub const DSKV_MAGIC: u32 = 0x564b5344; // "DSKV"
-pub const DSKV_VERSION: u32 = 1;
+/// 2 (p24-ack): states learned by earlier builds may hold rows another request's recall wrote over (a pass resumed a
+/// state whose rows a disk recall had clobbered, then kept and learned a longer prefix of them); version 1 files fail
+/// the read (forgotten, learned again on use). The header's part sizes are checked too (rank 1 now uses its part A).
+pub const DSKV_VERSION: u32 = 2;
 
 pub fn snapPath(buf: []u8, dir: []const u8, key: u64, rank: u32) ![:0]const u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}/{x:0>16}.r{d}.bin", .{ dir, key, rank }, 0);
@@ -1143,7 +1146,7 @@ pub const Lanes = struct {
 
         var header: [1024]u32 = undefined;
         var n = std.c.pread(fd, std.mem.sliceAsBytes(&header).ptr, 4096, 0);
-        if (n != 4096 or header[0] != DSKV_MAGIC or header[1] != DSKV_VERSION or header[4] != at) return error.SnapshotRead;
+        if (n != 4096 or header[0] != DSKV_MAGIC or header[1] != DSKV_VERSION or header[4] != at or header[5] != @as(u32, @truncate(a_bytes)) or header[6] != @as(u32, @truncate(b_bytes))) return error.SnapshotRead;
 
         // the followers read their halves while this rank reads its own; each answers whether it holds its half, and
         // a state a rank does not hold is not recalled (rank 0 resumes only states every rank keeps)
@@ -1303,6 +1306,30 @@ fn heldNote(kept: *const std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer), stage
     std.debug.print("{{\"rank1_held\": {{\"kept\": {d}, \"kept_mib\": {d}, \"staged\": {d}, \"staged_mib\": {d}}}}}\n", .{ kept.count(), dev >> 20, staged.count(), host >> 20 });
 }
 
+/// TF_DS_RECALL_VERIFY (tests only, log only): after a restore, slot `s`'s own state read back and compared byte for
+/// byte with the kept part it was restored from (a recalled state's part A from disk, or a kept one's): the restore
+/// round trip of this rank's part, which the answer-level repro cannot see.
+fn verifyRestored(gpa: std.mem.Allocator, m: *Model, b: cuda.DeviceBuffer, s: usize, id: u64) void {
+    const n = m.snapBytes();
+    if (b.ptr == 0 or b.len < n) return;
+    var tmp = cuda.DeviceBuffer.alloc(m.ctx.d, n) catch return;
+    defer tmp.free();
+    const want = gpa.alloc(u8, n) catch return;
+    defer gpa.free(want);
+    const got = gpa.alloc(u8, n) catch return;
+    defer gpa.free(got);
+    m.snapCopy(s, tmp.ptr, true) catch return;
+    m.stream.synchronize() catch return;
+    m.ctx.d.check(m.ctx.d.api.cuMemcpyDtoH_v2(want.ptr, b.ptr, n), "cuMemcpyDtoH") catch return;
+    m.ctx.d.check(m.ctx.d.api.cuMemcpyDtoH_v2(got.ptr, tmp.ptr, n), "cuMemcpyDtoH") catch return;
+    const same = std.mem.eql(u8, want, got);
+    var diff: usize = 0;
+    if (!same) for (want, got) |x, y| {
+        if (x != y) diff += 1;
+    };
+    std.debug.print("{{\"restore_verify\": {{\"id\": {d}, \"slot\": {d}, \"same\": {}, \"bytes\": {d}, \"differing\": {d}}}}}\n", .{ id, s, same, n, diff });
+}
+
 /// TF_DS_RECALL_FAULT (tests only): a follower refuses every snap_load ("load") or every restore of a state read back
 /// from disk ("restore"), as a failed allocation or copy would; rank 0 then prefills those prompts from 0.
 /// "restore_late": a follower fails a recalled state's restore AFTER importing its rows (a partial restore: the extent
@@ -1331,7 +1358,7 @@ fn loadHalf(gpa: std.mem.Allocator, m: *Model, kept: *std.AutoHashMapUnmanaged(u
     const a_bytes = m.snapBytes();
     const b_bytes = model.Model.planeBBytes(at);
     var header: [1024]u32 = undefined;
-    if (std.c.pread(fd, std.mem.sliceAsBytes(&header).ptr, 4096, 0) != 4096 or header[0] != DSKV_MAGIC or header[1] != DSKV_VERSION or header[4] != at) return error.SnapshotRead;
+    if (std.c.pread(fd, std.mem.sliceAsBytes(&header).ptr, 4096, 0) != 4096 or header[0] != DSKV_MAGIC or header[1] != DSKV_VERSION or header[4] != at or header[5] != @as(u32, @truncate(a_bytes)) or header[6] != @as(u32, @truncate(b_bytes))) return error.SnapshotRead;
     const host_a = try gpa.alloc(u8, a_bytes);
     defer gpa.free(host_a);
     const rows = try gpa.alloc(u8, b_bytes);
@@ -1399,6 +1426,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
         staged.deinit(gpa);
     }
     var drops: u64 = 0;
+    const verify = std.c.getenv("TF_DS_RECALL_VERIFY") != null; // tests only: compare each restored slot part with its kept part
     const fault = recallFault();
     if (fault != .none) std.debug.print("{{\"recall_fault\": \"{s}\"}}\n", .{@tagName(fault)});
     while (true) {
@@ -1546,6 +1574,7 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                     try ack(peer, false);
                     continue;
                 };
+                if (verify) verifyRestored(gpa, m, kept.get(id).?, s, id);
                 try ack(peer, true);
             },
             .snap_drop => {

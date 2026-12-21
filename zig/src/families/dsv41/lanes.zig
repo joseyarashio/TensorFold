@@ -349,10 +349,12 @@ pub const Lanes = struct {
     next_snap: u64 = 1,
     fill: ?Fill = null, // the prompt pass that runs in pieces between rounds, from its next chunk
     paused: ?Fill = null, // the pass a short prompt cut into (lanes' cut_in), resumed by its next piece
+    fault: RecallFault = .none, // TF_DS_RECALL_FAULT (tests only)
     rows: redraw.Rows = .{}, // the logits rows a redraw may read (structured output)
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
-        var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null, .fault = recallFault() };
+        if (ln.fault != .none) std.log.warn("dsv41: TF_DS_RECALL_FAULT={s}: a test build setting, recalls fail on purpose", .{@tagName(ln.fault)});
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -732,6 +734,7 @@ pub const Lanes = struct {
             sn.staged_b = null;
             sn.base = base;
             sn.end = base + size;
+            if (self.fault == .r0restore) return error.InjectedFault; // the rows written, the slot's own part not
         } else if (base != sn.base) {
             try m.copyExtent(sn.base, base, sn.at);
         }
@@ -1193,8 +1196,11 @@ pub const Lanes = struct {
         };
         var held = true;
         if (asked) {
+            const t_w = self.m.now();
             held = try peerAcks(self.m.followers());
             answered = true;
+            // log only: how long rank 0 waits for the followers' halves after reading its own (a recall's added sync)
+            std.log.info("dsv41: recall {d} tokens: follower load wait {d} us", .{ at, (self.m.now() - t_w) / 1000 });
         }
         try self.snaps.append(self.gpa, sn);
         if (!held) {
@@ -1283,12 +1289,15 @@ fn heldNote(kept: *const std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer), stage
 
 /// TF_DS_RECALL_FAULT (tests only): a follower refuses every snap_load ("load") or every restore of a state read back
 /// from disk ("restore"), as a failed allocation or copy would; rank 0 then prefills those prompts from 0.
-const RecallFault = enum { none, load, restore };
+/// "restore_late": a follower fails a recalled state's restore AFTER importing its rows (a partial restore: the extent
+/// written, the slot's own part not). "r0restore" (on rank 0): rank 0 fails its own part after importing the rows.
+const RecallFault = enum { none, load, restore, restore_late, r0restore };
 
 fn recallFault() RecallFault {
     const v = std.mem.span(std.c.getenv("TF_DS_RECALL_FAULT") orelse return .none);
-    if (std.mem.eql(u8, v, "load")) return .load;
-    if (std.mem.eql(u8, v, "restore")) return .restore;
+    inline for (.{ "load", "restore", "restore_late", "r0restore" }) |name| {
+        if (std.mem.eql(u8, v, name)) return @field(RecallFault, name);
+    }
     return .none;
 }
 
@@ -1332,6 +1341,7 @@ fn restoreHalf(gpa: std.mem.Allocator, m: *Model, kept: *std.AutoHashMapUnmanage
     if (rows) |r| {
         if (fault == .restore) return error.InjectedFault;
         try m.importExtent(to, at, r);
+        if (fault == .restore_late) return error.InjectedFault; // the rows written, the slot's own part not
     } else if (from != to) try m.copyExtent(from, to, at);
     try m.snapCopy(s, b.ptr, false);
 }
